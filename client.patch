@@ -1,0 +1,1677 @@
+--- net/minecraft/src/TileEntityFurnace.java
++++ net/minecraft/src/TileEntityFurnace.java
+@@ -1,5 +1,12 @@
+ package net.minecraft.src;
+ 
++/**
++ * Furnace tile entity and inventory implementation.
++ *
++ * This patch exposes furnace slot semantics to generic container code through
++ * isItemValidForSlot(...), allowing shift-click, wheel movement, and drag placement
++ * to treat input, fuel, and output slots differently.
++ */
+ public class TileEntityFurnace extends TileEntity implements IInventory {
+ 	private ItemStack[] furnaceItemStacks = new ItemStack[3];
+ 	private int furnaceBurnTime = 0;
+@@ -39,11 +46,10 @@
+ 		if(var2 != null && var2.stackSize > this.getInventoryStackLimit()) {
+ 			var2.stackSize = this.getInventoryStackLimit();
+ 		}
+-
+ 	}
+ 
+ 	public String getInvName() {
+-		return "Chest";
++		return "Furnace";
+ 	}
+ 
+ 	public void readFromNBT(NBTTagCompound var1) {
+@@ -94,7 +100,6 @@
+ 		if(this.currentItemBurnTime == 0) {
+ 			this.currentItemBurnTime = 200;
+ 		}
+-
+ 		return this.furnaceBurnTime * var1 / this.currentItemBurnTime;
+ 	}
+ 
+@@ -143,7 +148,6 @@
+ 		if(var2) {
+ 			this.onInventoryChanged();
+ 		}
+-
+ 	}
+ 
+ 	private boolean canSmelt() {
+@@ -168,20 +172,39 @@
+ 			if(this.furnaceItemStacks[0].stackSize <= 0) {
+ 				this.furnaceItemStacks[0] = null;
+ 			}
+-
+ 		}
+ 	}
+ 
+-	private int getSmeltingResultItem(int var1) {
++	/**
++	 * Returns the item/block ID produced by smelting the given input item ID, or -1
++	 * if the furnace has no recipe for it. This is also used by slot validation.
++	 */
++	public int getSmeltingResultItem(int var1) {
+ 		return var1 == Block.oreIron.blockID ? Item.ingotIron.shiftedIndex : (var1 == Block.oreGold.blockID ? Item.ingotGold.shiftedIndex : (var1 == Block.oreDiamond.blockID ? Item.diamond.shiftedIndex : (var1 == Block.sand.blockID ? Block.glass.blockID : (var1 == Item.porkRaw.shiftedIndex ? Item.porkCooked.shiftedIndex : (var1 == Item.fishRaw.shiftedIndex ? Item.fishCooked.shiftedIndex : (var1 == Block.cobblestone.blockID ? Block.stone.blockID : (var1 == Item.clay.shiftedIndex ? Item.brick.shiftedIndex : -1)))))));
+ 	}
+ 
+-	private int getItemBurnTime(ItemStack var1) {
++	/**
++	 * Returns the number of ticks the given stack can power a furnace for, or 0 if
++	 * it is not a fuel item. Exposed publicly so container helpers can reuse the same
++	 * fuel logic as the furnace itself.
++	 */
++	public int getItemBurnTime(ItemStack var1) {
+ 		if(var1 == null) {
+ 			return 0;
+ 		} else {
+ 			int var2 = var1.getItem().shiftedIndex;
+ 			return var2 < 256 && Block.blocksList[var2].blockMaterial == Material.wood ? 300 : (var2 == Item.stick.shiftedIndex ? 100 : (var2 == Item.coal.shiftedIndex ? 1600 : (var2 == Item.bucketLava.shiftedIndex ? 20000 : 0)));
+ 		}
++	}
++
++	@Override
++	public boolean isItemValidForSlot(int slotIndex, ItemStack stack) {
++		// Slot 2 is output-only. Slot 1 only accepts valid fuel. Slot 0 only accepts
++		// smeltable inputs. Generic container logic relies on these rules when routing
++		// transfers into the furnace.
++		if(slotIndex == 2) return false;
++		if(slotIndex == 1) return this.getItemBurnTime(stack) > 0;
++		if(slotIndex == 0) return this.getSmeltingResultItem(stack.itemID) >= 0;
++		return true;
+ 	}
+ }
+--- net/minecraft/src/GuiContainer.java
++++ net/minecraft/src/GuiContainer.java
+@@ -1,49 +1,227 @@
+ package net.minecraft.src;
+ 
+ import java.util.ArrayList;
++import java.util.HashSet;
+ import java.util.List;
++import org.lwjgl.input.Keyboard;
++import org.lwjgl.input.Mouse;
+ import org.lwjgl.opengl.GL11;
+ import org.lwjgl.opengl.GL12;
+ 
++/**
++ * Base class for all container-style GUIs.
++ *
++ * This class owns nearly all client-side inventory interaction behavior:
++ * - normal click pickup / place / merge
++ * - shift-click quick move
++ * - left-drag gather or left-drag even distribution (depending on how the drag started)
++ * - right-drag place-one-per-slot
++ * - double-click gather-all
++ * - mouse wheel transfer between the two inventories visible in the GUI
++ *
++ * Important maintenance note:
++ * A lot of bugs in this class come from input ordering, not from slot math.
++ * `mouseClicked(...)`, `mouseMovedOrUp(...)`, and the per-frame drag handlers in
++ * `drawScreen(...)` all participate in the same gestures, so changing one path can
++ * easily break another if their state flags stop agreeing.
++ */
+ public abstract class GuiContainer extends GuiScreen {
+ 	private static RenderItem itemRenderer = new RenderItem();
+ 	protected int xSize = 176;
+ 	protected int ySize = 166;
+ 	protected List inventorySlots = new ArrayList();
+ 
+-	public void drawScreen(int var1, int var2, float var3) {
++	// Optional Linux-only fallback used when LWJGL keyboard polling misses hardware Shift state.
++	private static Object x11Display = null;
++	private static int LSHIFT_CODE = -1;
++	private static int RSHIFT_CODE = -1;
++	private static boolean jnaInitialized = false;
++	private static Object xQueryKeymapFunc = null;
++	private static java.lang.reflect.Method jnaInvokeMethod = null;
++
++	// Per-gesture state. These flags deliberately separate drag modes so they do not fall through into each other.
++	private Slot lastShiftClickedSlot = null;
++	private HashSet rightClickDraggedSlots = new HashSet();
++	private HashSet leftClickDraggedSlots = new HashSet();
++	private boolean isLeftClickDragging = false;
++	private boolean leftDragStartedWithHeldItem = false;
++	private boolean isRightClickDragging = false;
++	private boolean ignoreMouseClicksUntilRightRelease = false;
++
++	// Cross-click timing / state used by left-drag distribution and double-click gather.
++	private long lastClickTime = 0L;
++	private int lastClickButton = -1;
++	private boolean isLeftDragDistributing = false;
++	private List leftDragDistributionSlots = new ArrayList();
++
++	// Lightweight undo cache for held-item double click.
++	// The first click may temporarily place / merge, so we cache pre-click state and restore it if the second click becomes a gather-all gesture.
++	private Slot lastHeldItemDoubleClickSlot = null;
++	private ItemStack lastHeldItemDoubleClickCursorStack = null;
++	private ItemStack lastHeldItemDoubleClickSlotStack = null;
++
++	/**
++	 * Initializes JNA dynamically to fix LWJGL keyboard state issues on Linux systems.
++	 */
++	private void initJNA() {
++		if(jnaInitialized) {
++			return;
++		}
++
++		try {
++			// Only attempt on Linux to prevent crashes on Windows/Mac
++			if(System.getProperty("os.name").toLowerCase().contains("linux")) {
++				Class nativeLibraryClass = Class.forName("com.sun.jna.NativeLibrary");
++				java.lang.reflect.Method getInstance = nativeLibraryClass.getMethod("getInstance", new Class[]{String.class});
++				Object x11 = getInstance.invoke((Object)null, new Object[]{"X11"});
++
++				java.lang.reflect.Method getFunction = nativeLibraryClass.getMethod("getFunction", new Class[]{String.class});
++				Object xOpenDisplay = getFunction.invoke(x11, new Object[]{"XOpenDisplay"});
++				Object xKeysymToKeycode = getFunction.invoke(x11, new Object[]{"XKeysymToKeycode"});
++				xQueryKeymapFunc = getFunction.invoke(x11, new Object[]{"XQueryKeymap"});
++
++				Class functionClass = Class.forName("com.sun.jna.Function");
++				jnaInvokeMethod = functionClass.getMethod("invoke", new Class[]{Class.class, Object[].class});
++				Class pointerClass = Class.forName("com.sun.jna.Pointer");
++
++				x11Display = jnaInvokeMethod.invoke(xOpenDisplay, new Object[]{pointerClass, new Object[]{null}});
++				if(x11Display != null) {
++					Object lShiftRes = jnaInvokeMethod.invoke(xKeysymToKeycode, new Object[]{Integer.class, new Object[]{x11Display, new Long(0xFFE1L)}});
++					LSHIFT_CODE = ((Integer)lShiftRes).intValue();
++
++					Object rShiftRes = jnaInvokeMethod.invoke(xKeysymToKeycode, new Object[]{Integer.class, new Object[]{x11Display, new Long(0xFFE2L)}});
++					RSHIFT_CODE = ((Integer)rShiftRes).intValue();
++				}
++			}
++		} catch(Throwable ignored) {
++			// Fail silently if JNA is unavailable. The mod will gracefully fall back to LWJGL.
++			x11Display = null;
++		}
++
++		jnaInitialized = true;
++	}
++
++	/**
++	 * Polls the hardware shift state securely through X11 on Linux.
++	 */
++	private boolean isHardwareShiftDown() {
++		if(!jnaInitialized) {
++			this.initJNA();
++		}
++
++		if(x11Display == null || xQueryKeymapFunc == null || jnaInvokeMethod == null) {
++			return false;
++		} else {
++			try {
++				byte[] keys = new byte[32];
++				jnaInvokeMethod.invoke(xQueryKeymapFunc, new Object[]{Integer.class, new Object[]{x11Display, keys}});
++				boolean left = false;
++				if(LSHIFT_CODE != -1) {
++					left = (keys[LSHIFT_CODE >> 3] & 1 << (LSHIFT_CODE & 7)) != 0;
++				}
++
++				boolean right = false;
++				if(RSHIFT_CODE != -1) {
++					right = (keys[RSHIFT_CODE >> 3] & 1 << (RSHIFT_CODE & 7)) != 0;
++				}
++
++				return left || right;
++			} catch(Exception ignored) {
++				return false;
++			}
++		}
++	}
++
++	/**
++	 * Returns true if either the left or right shift key is currently depressed.
++	 */
++	private boolean isShiftKeyDown() {
++		boolean isShift = Keyboard.isKeyDown(Keyboard.KEY_LSHIFT) || Keyboard.isKeyDown(Keyboard.KEY_RSHIFT);
++		if(!isShift) {
++			isShift = this.isHardwareShiftDown();
++		}
++
++		return isShift;
++	}
++
++	/**
++	 * Main render loop.
++	 *
++	 * Besides drawing, this also advances ongoing drag gestures once per frame. That is
++	 * intentional: drag-distribution preview and drag-gather behavior need continuous hover
++	 * updates while the mouse button is held down.
++	 */
++	public void drawScreen(int mouseX, int mouseY, float partialTicks) {
+ 		this.drawDefaultBackground();
+-		int var4 = (this.width - this.xSize) / 2;
+-		int var5 = (this.height - this.ySize) / 2;
+-		this.drawGuiContainerBackgroundLayer(var3);
++		int offsetX = (this.width - this.xSize) / 2;
++		int offsetY = (this.height - this.ySize) / 2;
++		boolean isLeftMouseDown = Mouse.isButtonDown(0);
++		boolean isRightMouseDown = Mouse.isButtonDown(1);
++		boolean isShift = this.isShiftKeyDown();
++		InventoryPlayer playerInv = this.mc.thePlayer.inventory;
++
++		// Update active drag gestures before drawing so slot previews and cursor counts stay in sync.
++		this.handleLeftClickDrag(mouseX, mouseY, isLeftMouseDown, isShift, playerInv);
++		this.handleRightClickDrag(mouseX, mouseY, isRightMouseDown, playerInv);
++
++		this.drawGuiContainerBackgroundLayer(partialTicks);
+ 		GL11.glPushMatrix();
+ 		GL11.glRotatef(180.0F, 1.0F, 0.0F, 0.0F);
+ 		RenderHelper.enableStandardItemLighting();
+ 		GL11.glPopMatrix();
+ 		GL11.glPushMatrix();
+-		GL11.glTranslatef((float)var4, (float)var5, 0.0F);
++		GL11.glTranslatef((float)offsetX, (float)offsetY, 0.0F);
+ 		GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
+ 		GL11.glEnable(GL12.GL_RESCALE_NORMAL);
+ 
+-		for(int var6 = 0; var6 < this.inventorySlots.size(); ++var6) {
+-			SlotInventory var7 = (SlotInventory)this.inventorySlots.get(var6);
+-			this.drawSlotInventory(var7);
+-			if(var7.isAtCursorPos(var1, var2)) {
++		// Draw slots and apply a simple hover highlight. This is purely visual and should not mutate inventory state.
++		for(int i = 0; i < this.inventorySlots.size(); ++i) {
++			SlotInventory slot = (SlotInventory)this.inventorySlots.get(i);
++			this.drawSlotInventory(slot);
++			if(slot.isAtCursorPos(mouseX, mouseY)) {
+ 				GL11.glDisable(GL11.GL_LIGHTING);
+ 				GL11.glDisable(GL11.GL_DEPTH_TEST);
+-				int var8 = var7.xPos;
+-				int var9 = var7.yPos;
+-				this.drawGradientRect(var8, var9, var8 + 16, var9 + 16, -2130706433, -2130706433);
++				int slotX = slot.xPos;
++				int slotY = slot.yPos;
++				this.drawGradientRect(slotX, slotY, slotX + 16, slotY + 16, -2130706433, -2130706433);
+ 				GL11.glEnable(GL11.GL_LIGHTING);
+ 				GL11.glEnable(GL11.GL_DEPTH_TEST);
+ 			}
+ 		}
+ 
+-		InventoryPlayer var10 = this.mc.thePlayer.inventory;
+-		if(var10.draggingItemStack != null) {
++		// Choose what to render on the cursor. During left-drag distribution we show the remaining cursor stack, not the original full stack.
++		ItemStack draggedToRender = playerInv.draggingItemStack;
++		
++		// Distribution preview is visual-only until mouse-up. We simulate what would be placed into
++		// each selected slot, then render the remainder on the cursor so the preview feels vanilla-like.
++		if(this.isLeftDragDistributing && draggedToRender != null && this.leftDragDistributionSlots.size() > 0) {
++			int amountPerSlot = draggedToRender.stackSize / this.leftDragDistributionSlots.size();
++			if (this.leftDragDistributionSlots.size() == 1) amountPerSlot = draggedToRender.stackSize;
++
++			int placedTotal = 0;
++			for(int i = 0; i < this.leftDragDistributionSlots.size(); i++) {
++				Slot slot = (Slot)this.leftDragDistributionSlots.get(i);
++				int spaceLeft = this.getMaxAcceptableStackSize(slot, draggedToRender);
++				if (slot.getStack() != null) spaceLeft -= slot.getStack().stackSize;
++				int toAdd = amountPerSlot;
++				if(toAdd > spaceLeft) toAdd = spaceLeft;
++				placedTotal += toAdd;
++			}
++
++			int remaining = draggedToRender.stackSize - placedTotal;
++			if (remaining > 0) {
++				ItemStack renderCopy = draggedToRender.copy();
++				renderCopy.stackSize = remaining;
++				draggedToRender = renderCopy;
++			} else {
++				draggedToRender = null;
++			}
++		}
++
++		if(draggedToRender != null) {
+ 			GL11.glTranslatef(0.0F, 0.0F, 32.0F);
+-			itemRenderer.renderItemIntoGUI(this.fontRenderer, this.mc.renderEngine, var10.draggingItemStack, var1 - var4 - 8, var2 - var5 - 8);
+-			itemRenderer.renderItemOverlayIntoGUI(this.fontRenderer, this.mc.renderEngine, var10.draggingItemStack, var1 - var4 - 8, var2 - var5 - 8);
++			itemRenderer.renderItemIntoGUI(this.fontRenderer, this.mc.renderEngine, draggedToRender, mouseX - offsetX - 8, mouseY - offsetY - 8);
++			itemRenderer.renderItemOverlayIntoGUI(this.fontRenderer, this.mc.renderEngine, draggedToRender, mouseX - offsetX - 8, mouseY - offsetY - 8);
+ 		}
+ 
+ 		GL11.glDisable(GL12.GL_RESCALE_NORMAL);
+@@ -56,174 +234,931 @@
+ 		GL11.glPopMatrix();
+ 	}
+ 
++	public void handleMouseInput() {
++		int mouseX = Mouse.getEventX() * this.width / this.mc.displayWidth;
++		int mouseY = this.height - Mouse.getEventY() * this.height / this.mc.displayHeight - 1;
++		if(Mouse.getEventButtonState()) {
++			this.mouseClicked(mouseX, mouseY, Mouse.getEventButton());
++		} else {
++			int wheelDelta = Mouse.getEventDWheel();
++			if(wheelDelta != 0) {
++				this.handleMouseWheel(mouseX, mouseY, wheelDelta);
++			} else {
++				this.mouseMovedOrUp(mouseX, mouseY, Mouse.getEventButton());
++			}
++		}
++	}
++
++	/**
++	 * Processes the active left-button drag gesture.
++	 *
++	 * There are two mutually exclusive left-drag modes:
++	 * 1) Drag started with an empty cursor -> gather matching items into the cursor.
++	 * 2) Drag started while already holding an item -> even distribution preview / commit.
++	 *
++	 * Keeping these modes separate is critical. When they overlap, single-click placement,
++	 * drag distribution, and double-click gather start stealing each other's events.
++	 */
++	private void handleLeftClickDrag(int mouseX, int mouseY, boolean isLeftMouseDown, boolean isShift, InventoryPlayer playerInv) {
++		if(isLeftMouseDown && this.isLeftDragDistributing) {
++			// Distribution mode: only extend the selected slot set while LMB stays held.
++			// Do not let generic left-drag pickup logic run in parallel.
++			Slot slotUnderCursor = this.getSlotAtPosition(mouseX, mouseY);
++			if(slotUnderCursor != null && this.isValidLeftDragDistributionSlot(slotUnderCursor, playerInv.draggingItemStack)) {
++				if(!this.leftDragDistributionSlots.contains(slotUnderCursor)) {
++					// Stop adding slots if we have stretched the stack as thin as possible (1 per slot)
++					if (this.leftDragDistributionSlots.size() < playerInv.draggingItemStack.stackSize) {
++						this.leftDragDistributionSlots.add(slotUnderCursor);
++					}
++				}
++			}
++			return; // Override standard left drag logic
++		}
++
++		if(isLeftMouseDown && this.isLeftClickDragging) {
++			Slot slotUnderCursor = this.getSlotAtPosition(mouseX, mouseY);
++			if(playerInv.draggingItemStack == null) {
++				if(isShift && this.canQuickMoveSlot(slotUnderCursor) && slotUnderCursor != this.lastShiftClickedSlot) {
++					this.quickMoveAllFromSlot(slotUnderCursor);
++					this.lastShiftClickedSlot = slotUnderCursor;
++				}
++
++				if(!isShift) {
++					this.lastShiftClickedSlot = null;
++				}
++			} else {
++				this.lastShiftClickedSlot = null;
++				if(isShift) {
++					if(this.canProcessDraggedSlot(slotUnderCursor, this.leftClickDraggedSlots) && !(slotUnderCursor instanceof SlotCrafting)) {
++						ItemStack slotStack = slotUnderCursor.getStack();
++						ItemStack dragStack = playerInv.draggingItemStack;
++						if(this.areItemStacksCompatible(slotStack, dragStack)) {
++							this.quickMoveMatchingFromSlot(slotUnderCursor, dragStack);
++							this.leftClickDraggedSlots.add(slotUnderCursor);
++						}
++					}
++				} else if(!this.leftDragStartedWithHeldItem) {
++					if(this.canProcessDraggedSlot(slotUnderCursor, this.leftClickDraggedSlots) && !(slotUnderCursor instanceof SlotCrafting)) {
++						this.pickupMatchingSlotToCursor(slotUnderCursor, playerInv.draggingItemStack);
++						this.leftClickDraggedSlots.add(slotUnderCursor);
++					}
++				}
++			}
++		} else if(!isLeftMouseDown) {
++			// Normal left-drag cleanup. Note that distribution cleanup happens on real mouse-up
++			// in mouseMovedOrUp(...), not here, so the selected slots survive long enough to commit.
++			this.isLeftClickDragging = false;
++			this.leftDragStartedWithHeldItem = false;
++			this.lastShiftClickedSlot = null;
++			this.leftClickDraggedSlots.clear();
++		}
++	}
++
++	/**
++	 * Processes RMB drag placement. Each visited valid slot receives at most one item.
++	 *
++	 * Unlike left distribution, this gesture commits immediately as the cursor passes over slots.
++	 * The visited-slot set prevents repeatedly placing into the same slot while the mouse stays over it.
++	 */
++	private void handleRightClickDrag(int mouseX, int mouseY, boolean isRightMouseDown, InventoryPlayer playerInv) {
++		if(isRightMouseDown && this.isRightClickDragging && playerInv.draggingItemStack != null) {
++			// Right-drag is eager: each valid newly visited slot receives one item immediately.
++			Slot slotUnderCursor = this.getSlotAtPosition(mouseX, mouseY);
++			if(this.canProcessDraggedSlot(slotUnderCursor, this.rightClickDraggedSlots)) {
++				ItemStack dragStack = playerInv.draggingItemStack;
++				ItemStack slotStack = slotUnderCursor.getStack();
++				if(slotUnderCursor.isItemValid(dragStack)) {
++					if(slotStack == null) {
++						int toDrop = 1;
++						int slotLimit = this.getMaxAcceptableStackSize(slotUnderCursor, dragStack);
++						if(toDrop > slotLimit) {
++							toDrop = slotLimit;
++						}
++
++						if(toDrop > 0) {
++							slotUnderCursor.putStack(dragStack.splitStack(toDrop));
++							if(dragStack.stackSize == 0) {
++								playerInv.draggingItemStack = null;
++								this.finishRightClickDragBecauseCursorEmptied();
++							}
++
++							slotUnderCursor.onSlotChanged();
++							this.rightClickDraggedSlots.add(slotUnderCursor);
++						}
++					} else if(this.areItemStacksCompatible(slotStack, dragStack)) {
++						int maxStack = this.getMaxAcceptableStackSize(slotUnderCursor, slotStack);
++						if(slotStack.stackSize < maxStack) {
++							dragStack.splitStack(1);
++							if(dragStack.stackSize == 0) {
++								playerInv.draggingItemStack = null;
++								this.finishRightClickDragBecauseCursorEmptied();
++							}
++
++							++slotStack.stackSize;
++							slotUnderCursor.onSlotChanged();
++							this.rightClickDraggedSlots.add(slotUnderCursor);
++						}
++					}
++				}
++			}
++		} else if(!isRightMouseDown || playerInv.draggingItemStack == null) {
++			this.isRightClickDragging = false;
++			this.rightClickDraggedSlots.clear();
++			if(!isRightMouseDown) {
++				this.ignoreMouseClicksUntilRightRelease = false;
++			}
++		}
++	}
++
++	/**
++	 * Special-case finish for RMB drag when the cursor stack reaches zero mid-gesture.
++	 *
++	 * We keep ignoring clicks until RMB is released so the final placement cannot accidentally
++	 * turn into a new click interaction on the slot under the mouse.
++	 */
++	private void finishRightClickDragBecauseCursorEmptied() {
++		this.ignoreMouseClicksUntilRightRelease = true;
++		this.finishRightClickDrag();
++	}
++
++	private void finishRightClickDrag() {
++		this.isRightClickDragging = false;
++		this.rightClickDraggedSlots.clear();
++	}
++
++	private boolean canProcessDraggedSlot(Slot slot, HashSet visitedSlots) {
++		return slot != null && !visitedSlots.contains(slot);
++	}
++
++	private boolean canQuickMoveSlot(Slot slot) {
++		return slot != null && slot.getStack() != null;
++	}
++
++	private void quickMoveAllFromSlot(Slot slot) {
++		int guard = 0;
++		boolean moved = this.shiftClickMove(slot);
++
++		while(moved && slot.getStack() != null && guard++ < 128) {
++			moved = this.shiftClickMove(slot);
++		}
++	}
++
++	private void quickMoveMatchingFromSlot(Slot slot, ItemStack referenceStack) {
++		int guard = 0;
++		boolean moved = this.shiftClickMove(slot);
++
++		while(moved && slot.getStack() != null && this.areItemStacksCompatible(slot.getStack(), referenceStack) && guard++ < 128) {
++			moved = this.shiftClickMove(slot);
++		}
++	}
++
+ 	protected void drawGuiContainerForegroundLayer() {
+ 	}
+ 
+-	protected abstract void drawGuiContainerBackgroundLayer(float var1);
+-
+-	private void drawSlotInventory(SlotInventory var1) {
+-		IInventory var2 = var1.inventory;
+-		int var3 = var1.slotIndex;
+-		int var4 = var1.xPos;
+-		int var5 = var1.yPos;
+-		ItemStack var6 = var2.getStackInSlot(var3);
+-		if(var6 == null) {
+-			int var7 = var1.func_775_c();
+-			if(var7 >= 0) {
++	protected abstract void drawGuiContainerBackgroundLayer(float partialTicks);
++
++	/**
++	 * Calculates the visual preview for a slot that is currently part of left-drag distribution.
++	 *
++	 * This does not mutate the underlying inventory. It only shows the stack size the slot would
++	 * have after mouse-up, while the cursor renders the remaining unplaced items.
++	 */
++	private ItemStack getPreviewStackForSlot(Slot slot, ItemStack actualStack) {
++		if (this.isLeftDragDistributing && this.leftDragDistributionSlots.contains(slot)) {
++			InventoryPlayer playerInv = this.mc.thePlayer.inventory;
++			if(playerInv.draggingItemStack == null) return null;
++
++			int amountPerSlot = playerInv.draggingItemStack.stackSize / this.leftDragDistributionSlots.size();
++			if(this.leftDragDistributionSlots.size() == 1) amountPerSlot = playerInv.draggingItemStack.stackSize;
++
++			int spaceLeft = this.getMaxAcceptableStackSize(slot, playerInv.draggingItemStack);
++			if (actualStack != null) spaceLeft -= actualStack.stackSize;
++			
++			int toAdd = amountPerSlot;
++			if(toAdd > spaceLeft) toAdd = spaceLeft;
++
++			if (toAdd > 0) {
++				ItemStack preview = playerInv.draggingItemStack.copy();
++				preview.stackSize = (actualStack == null ? 0 : actualStack.stackSize) + toAdd;
++				return preview;
++			}
++		}
++		return null;
++	}
++
++	private void drawSlotInventory(SlotInventory slot) {
++		IInventory inventory = slot.inventory;
++		int slotIndex = slot.slotIndex;
++		int xPos = slot.xPos;
++		int yPos = slot.yPos;
++		ItemStack actualStack = inventory.getStackInSlot(slotIndex);
++		
++		ItemStack previewStack = this.getPreviewStackForSlot(slot, actualStack);
++		ItemStack stackToRender = previewStack != null ? previewStack : actualStack;
++
++		if(stackToRender == null) {
++			int backgroundIconIndex = slot.func_775_c();
++			if(backgroundIconIndex >= 0) {
+ 				GL11.glDisable(GL11.GL_LIGHTING);
+ 				this.mc.renderEngine.bindTexture(this.mc.renderEngine.getTexture("/gui/items.png"));
+-				this.drawTexturedModalRect(var4, var5, var7 % 16 * 16, var7 / 16 * 16, 16, 16);
++				this.drawTexturedModalRect(xPos, yPos, backgroundIconIndex % 16 * 16, backgroundIconIndex / 16 * 16, 16, 16);
+ 				GL11.glEnable(GL11.GL_LIGHTING);
+ 				return;
+ 			}
+ 		}
+ 
+-		itemRenderer.renderItemIntoGUI(this.fontRenderer, this.mc.renderEngine, var6, var4, var5);
+-		itemRenderer.renderItemOverlayIntoGUI(this.fontRenderer, this.mc.renderEngine, var6, var4, var5);
++		itemRenderer.renderItemIntoGUI(this.fontRenderer, this.mc.renderEngine, stackToRender, xPos, yPos);
++		itemRenderer.renderItemOverlayIntoGUI(this.fontRenderer, this.mc.renderEngine, stackToRender, xPos, yPos);
+ 	}
+ 
+-	private Slot getSlotAtPosition(int var1, int var2) {
+-		for(int var3 = 0; var3 < this.inventorySlots.size(); ++var3) {
+-			SlotInventory var4 = (SlotInventory)this.inventorySlots.get(var3);
+-			if(var4.isAtCursorPos(var1, var2)) {
+-				return var4;
++	private Slot getSlotAtPosition(int mouseX, int mouseY) {
++		for(int i = 0; i < this.inventorySlots.size(); ++i) {
++			SlotInventory slot = (SlotInventory)this.inventorySlots.get(i);
++			if(slot.isAtCursorPos(mouseX, mouseY)) {
++				return slot;
+ 			}
+ 		}
+ 
+ 		return null;
+ 	}
+ 
+-	protected void mouseClicked(int var1, int var2, int var3) {
+-		if(var3 == 0 || var3 == 1) {
+-			Slot var4 = this.getSlotAtPosition(var1, var2);
+-			InventoryPlayer var5 = this.mc.thePlayer.inventory;
+-			int var7;
+-			if(var4 != null) {
+-				ItemStack var6 = var4.getStack();
+-				if(var6 != null || var5.draggingItemStack != null) {
+-					if(var6 != null && var5.draggingItemStack == null) {
+-						var7 = var3 == 0 ? var6.stackSize : (var6.stackSize + 1) / 2;
+-						var5.draggingItemStack = var4.inventory.decrStackSize(var4.slotIndex, var7);
+-						if(var6.stackSize == 0) {
+-							var4.putStack((ItemStack)null);
+-						}
+-
+-						var4.onPickupFromSlot();
+-					} else if(var6 == null && var5.draggingItemStack != null && var4.isItemValid(var5.draggingItemStack)) {
+-						var7 = var3 == 0 ? var5.draggingItemStack.stackSize : 1;
+-						if(var7 > var4.getSlotStackLimit()) {
+-							var7 = var4.getSlotStackLimit();
+-						}
+-
+-						var4.putStack(var5.draggingItemStack.splitStack(var7));
+-						if(var5.draggingItemStack.stackSize == 0) {
+-							var5.draggingItemStack = null;
+-						}
+-					} else if(var6 != null && var5.draggingItemStack != null) {
+-						if(var4.isItemValid(var5.draggingItemStack)) {
+-							if(var6.itemID != var5.draggingItemStack.itemID) {
+-								if(var5.draggingItemStack.stackSize <= var4.getSlotStackLimit()) {
+-									var4.putStack(var5.draggingItemStack);
+-									var5.draggingItemStack = var6;
+-								}
+-							} else if(var6.itemID == var5.draggingItemStack.itemID) {
+-								if(var3 == 0) {
+-									var7 = var5.draggingItemStack.stackSize;
+-									if(var7 > var4.getSlotStackLimit() - var6.stackSize) {
+-										var7 = var4.getSlotStackLimit() - var6.stackSize;
+-									}
+-
+-									if(var7 > var5.draggingItemStack.getMaxStackSize() - var6.stackSize) {
+-										var7 = var5.draggingItemStack.getMaxStackSize() - var6.stackSize;
+-									}
+-
+-									var5.draggingItemStack.splitStack(var7);
+-									if(var5.draggingItemStack.stackSize == 0) {
+-										var5.draggingItemStack = null;
+-									}
+-
+-									var6.stackSize += var7;
+-								} else if(var3 == 1) {
+-									var7 = 1;
+-									if(var7 > var4.getSlotStackLimit() - var6.stackSize) {
+-										var7 = var4.getSlotStackLimit() - var6.stackSize;
+-									}
+-
+-									if(var7 > var5.draggingItemStack.getMaxStackSize() - var6.stackSize) {
+-										var7 = var5.draggingItemStack.getMaxStackSize() - var6.stackSize;
+-									}
+-
+-									var5.draggingItemStack.splitStack(var7);
+-									if(var5.draggingItemStack.stackSize == 0) {
+-										var5.draggingItemStack = null;
+-									}
+-
+-									var6.stackSize += var7;
+-								}
+-							}
+-						} else if(var6.itemID == var5.draggingItemStack.itemID && var5.draggingItemStack.getMaxStackSize() > 1) {
+-							var7 = var6.stackSize;
+-							if(var7 > 0 && var7 + var5.draggingItemStack.stackSize <= var5.draggingItemStack.getMaxStackSize()) {
+-								var5.draggingItemStack.stackSize += var7;
+-								var6.splitStack(var7);
+-								if(var6.stackSize == 0) {
+-									var4.putStack((ItemStack)null);
+-								}
+-
+-								var4.onPickupFromSlot();
+-							}
+-						}
+-					}
+-				}
+-
+-				var4.onSlotChanged();
+-			} else if(var5.draggingItemStack != null) {
+-				int var9 = (this.width - this.xSize) / 2;
+-				var7 = (this.height - this.ySize) / 2;
+-				if(var1 < var9 || var2 < var7 || var1 >= var9 + this.xSize || var2 >= var7 + this.xSize) {
+-					EntityPlayerSP var8 = this.mc.thePlayer;
+-					if(var3 == 0) {
+-						var8.dropPlayerItem(var5.draggingItemStack);
+-						var5.draggingItemStack = null;
+-					}
+-
+-					if(var3 == 1) {
+-						var8.dropPlayerItem(var5.draggingItemStack.splitStack(1));
+-						if(var5.draggingItemStack.stackSize == 0) {
+-							var5.draggingItemStack = null;
+-						}
+-					}
+-				}
+-			}
+-		}
+-
+-	}
+-
+-	protected void mouseMovedOrUp(int var1, int var2, int var3) {
+-		if(var3 == 0) {
+-		}
+-
+-	}
+-
+-	protected void keyTyped(char var1, int var2) {
+-		if(var2 == 1 || var2 == this.mc.gameSettings.keyBindInventory.keyCode) {
++	/**
++	 * Returns true if the hovered slot can participate in the current left-drag distribution gesture.
++	 *
++	 * We exclude craft result slots, invalid item targets, incompatible stacks, and full stacks.
++	 */
++	private boolean isValidLeftDragDistributionSlot(Slot slot, ItemStack cursorStack) {
++		if (slot == null || cursorStack == null || slot instanceof SlotCrafting) return false;
++		if (!slot.isItemValid(cursorStack)) return false;
++		ItemStack slotStack = slot.getStack();
++		if (slotStack != null && !this.areItemStacksCompatible(slotStack, cursorStack)) return false;
++		int maxAcceptable = this.getMaxAcceptableStackSize(slot, cursorStack);
++		if (slotStack != null && slotStack.stackSize >= maxAcceptable) return false;
++		return true;
++	}
++
++	/**
++	 * Commits the currently previewed left-drag distribution on mouse-up.
++	 *
++	 * The split is floor(stackSize / selectedSlots), with any remainder staying on the cursor.
++	 * This intentionally matches the requested vanilla-like behavior.
++	 */
++	private void applyLeftDragDistribution(InventoryPlayer playerInv) {
++		if (playerInv.draggingItemStack == null || this.leftDragDistributionSlots.size() == 0) return;
++
++		int amountPerSlot = playerInv.draggingItemStack.stackSize / this.leftDragDistributionSlots.size();
++
++		for (int i = 0; i < this.leftDragDistributionSlots.size(); i++) {
++			Slot slot = (Slot)this.leftDragDistributionSlots.get(i);
++			ItemStack slotStack = slot.getStack();
++
++			int spaceLeft = this.getMaxAcceptableStackSize(slot, playerInv.draggingItemStack);
++			if (slotStack != null) spaceLeft -= slotStack.stackSize;
++
++			int toAdd = amountPerSlot;
++			if (this.leftDragDistributionSlots.size() == 1) {
++				toAdd = playerInv.draggingItemStack.stackSize;
++			}
++
++			if (toAdd > spaceLeft) toAdd = spaceLeft;
++
++			if (toAdd > 0) {
++				if (slotStack == null) {
++					slot.putStack(playerInv.draggingItemStack.splitStack(toAdd));
++				} else {
++					slotStack.stackSize += toAdd;
++					playerInv.draggingItemStack.stackSize -= toAdd;
++				}
++				slot.onSlotChanged();
++			}
++		}
++
++		if (playerInv.draggingItemStack != null && playerInv.draggingItemStack.stackSize <= 0) {
++			playerInv.draggingItemStack = null;
++		}
++	}
++
++	/**
++	 * Pulls all compatible items from inventory slots into the cursor stack until it is full.
++	 */
++	private void gatherItemsToCursor(ItemStack cursorStack) {
++		if (cursorStack == null) return;
++		int maxStack = cursorStack.getMaxStackSize();
++		if (cursorStack.stackSize >= maxStack) return;
++
++		for (int i = 0; i < this.inventorySlots.size(); ++i) {
++			Slot slot = (Slot) this.inventorySlots.get(i);
++			if (slot != null && !(slot instanceof SlotCrafting) && slot.getStack() != null) {
++				ItemStack slotStack = slot.getStack();
++				if (this.areItemStacksCompatible(slotStack, cursorStack) && slotStack.stackSize < maxStack) {
++					int needed = maxStack - cursorStack.stackSize;
++					if (needed <= 0) return;
++					int toTake = Math.min(needed, slotStack.stackSize);
++					cursorStack.stackSize += toTake;
++					slotStack.stackSize -= toTake;
++					if (slotStack.stackSize == 0) slot.putStack((ItemStack) null);
++					slot.onPickupFromSlot();
++					slot.onSlotChanged();
++				}
++			}
++		}
++
++		for (int i = 0; i < this.inventorySlots.size(); ++i) {
++			Slot slot = (Slot) this.inventorySlots.get(i);
++			if (slot != null && !(slot instanceof SlotCrafting) && slot.getStack() != null) {
++				ItemStack slotStack = slot.getStack();
++				if (this.areItemStacksCompatible(slotStack, cursorStack)) {
++					int needed = maxStack - cursorStack.stackSize;
++					if (needed <= 0) return;
++					int toTake = Math.min(needed, slotStack.stackSize);
++					cursorStack.stackSize += toTake;
++					slotStack.stackSize -= toTake;
++					if (slotStack.stackSize == 0) slot.putStack((ItemStack) null);
++					slot.onPickupFromSlot();
++					slot.onSlotChanged();
++				}
++			}
++		}
++	}
++
++	/**
++	 * Primary click entry point.
++	 *
++	 * Ordering matters here:
++	 * 1) ignore any deferred click suppression from previous drag gestures
++	 * 2) detect double-click before normal placement permanently mutates state
++	 * 3) decide whether LMB starts single-slot interaction, drag-gather, or drag-distribution
++	 * 4) fall through to normal pickup / place / merge behavior if no special gesture intercepts it
++	 */
++	protected void mouseClicked(int mouseX, int mouseY, int mouseButton) {
++		if(this.ignoreMouseClicksUntilRightRelease) {
++			return;
++		}
++
++		if(mouseButton == 0 || mouseButton == 1 || mouseButton == 2) {
++			Slot hoveredSlot = this.getSlotAtPosition(mouseX, mouseY);
++			InventoryPlayer playerInv = this.mc.thePlayer.inventory;
++
++			boolean isShift = this.isShiftKeyDown();
++			boolean isMiddleClick = mouseButton == 2;
++			boolean allowQuickMoveWithCursor = isShift && hoveredSlot instanceof SlotCrafting;
++
++			long timeNow = System.currentTimeMillis();
++			boolean isDoubleClick = (timeNow - this.lastClickTime < 250L) && (this.lastClickButton == mouseButton);
++			this.lastClickTime = timeNow;
++			this.lastClickButton = mouseButton;
++
++			if(mouseButton == 0) {
++				// LMB has the most complicated state machine in this class. Keep gesture detection above
++				// the vanilla-style pickup / place logic below, or clicks will fight drag / double-click behavior.
++				// 1) Lightweight double-click undo.
++				// If the first click temporarily placed / merged a held stack, restore the pre-click state
++				// before running gather-all on the second click.
++				if (isDoubleClick && playerInv.draggingItemStack == null && this.lastHeldItemDoubleClickSlot != null && this.lastHeldItemDoubleClickSlot == hoveredSlot) {
++					playerInv.draggingItemStack = this.lastHeldItemDoubleClickCursorStack.copy();
++					hoveredSlot.putStack(this.lastHeldItemDoubleClickSlotStack == null ? null : this.lastHeldItemDoubleClickSlotStack.copy());
++					hoveredSlot.onSlotChanged();
++				}
++
++				// 2) Gather all compatible items into the cursor on double click.
++				if (isDoubleClick && playerInv.draggingItemStack != null && hoveredSlot != null) {
++					this.gatherItemsToCursor(playerInv.draggingItemStack);
++					this.isLeftClickDragging = false;
++					this.isLeftDragDistributing = false;
++					this.lastClickTime = 0L; // Reset to prevent triple click issues
++					return;
++				}
++
++				// 3) Cache pre-click state for the held-item double-click path.
++				if (playerInv.draggingItemStack != null && hoveredSlot != null && !(hoveredSlot instanceof SlotCrafting)) {
++					this.lastHeldItemDoubleClickSlot = hoveredSlot;
++					this.lastHeldItemDoubleClickCursorStack = playerInv.draggingItemStack.copy();
++					this.lastHeldItemDoubleClickSlotStack = hoveredSlot.getStack() == null ? null : hoveredSlot.getStack().copy();
++				} else {
++					this.lastHeldItemDoubleClickSlot = null;
++				}
++
++				// 4) Intercept held-item LMB before normal placement and treat it as the start of a
++				// potential distribution gesture. If the user keeps dragging, we stay in distribution mode;
++				// if they simply click and release, mouse-up will commit the normal single-slot action.
++				if (!isShift && playerInv.draggingItemStack != null && hoveredSlot != null && this.isValidLeftDragDistributionSlot(hoveredSlot, playerInv.draggingItemStack)) {
++					this.isLeftDragDistributing = true;
++					this.leftDragDistributionSlots.clear();
++					this.leftDragDistributionSlots.add(hoveredSlot);
++					return; 
++				}
++
++				this.isLeftClickDragging = true;
++				this.leftDragStartedWithHeldItem = playerInv.draggingItemStack != null;
++				this.lastShiftClickedSlot = hoveredSlot;
++				this.leftClickDraggedSlots.clear();
++				if(hoveredSlot != null) {
++					this.leftClickDraggedSlots.add(hoveredSlot);
++				}
++			} else if(mouseButton == 1) {
++				// Only flag this as a right-click drag if you ALREADY had an item!
++				this.isRightClickDragging = playerInv.draggingItemStack != null;
++				this.rightClickDraggedSlots.clear();
++				if(hoveredSlot != null) {
++					this.rightClickDraggedSlots.add(hoveredSlot);
++				}
++			}
++
++			if(hoveredSlot != null && (isShift || isMiddleClick) && (playerInv.draggingItemStack == null || allowQuickMoveWithCursor)) {
++				if(hoveredSlot.getStack() != null) {
++					this.quickMoveAllFromSlot(hoveredSlot);
++				}
++				return;
++			}
++
++			if(mouseButton == 2) {
++				return;
++			}
++
++			if(hoveredSlot != null) {
++				ItemStack slotStack = hoveredSlot.getStack();
++				if(slotStack != null || playerInv.draggingItemStack != null) {
++					if(slotStack != null && playerInv.draggingItemStack == null) {
++						int splitSize = mouseButton == 0 ? slotStack.stackSize : (slotStack.stackSize + 1) / 2;
++						playerInv.draggingItemStack = hoveredSlot.inventory.decrStackSize(hoveredSlot.slotIndex, splitSize);
++						if(slotStack.stackSize == 0) {
++							hoveredSlot.putStack((ItemStack)null);
++						}
++
++						hoveredSlot.onPickupFromSlot();
++					} else if(slotStack == null && playerInv.draggingItemStack != null && hoveredSlot.isItemValid(playerInv.draggingItemStack)) {
++						int amountToTake = mouseButton == 0 ? playerInv.draggingItemStack.stackSize : 1;
++						int slotLimit = this.getMaxAcceptableStackSize(hoveredSlot, playerInv.draggingItemStack);
++						if(amountToTake > slotLimit) {
++							amountToTake = slotLimit;
++						}
++
++						if(amountToTake > 0) {
++							hoveredSlot.putStack(playerInv.draggingItemStack.splitStack(amountToTake));
++							if(playerInv.draggingItemStack.stackSize == 0) {
++								playerInv.draggingItemStack = null;
++							}
++						}
++					} else if(slotStack != null && playerInv.draggingItemStack != null) {
++						if(hoveredSlot.isItemValid(playerInv.draggingItemStack)) {
++							if(!this.areItemStacksCompatible(slotStack, playerInv.draggingItemStack)) {
++								if(playerInv.draggingItemStack.stackSize <= this.getMaxAcceptableStackSize(hoveredSlot, playerInv.draggingItemStack)) {
++									hoveredSlot.putStack(playerInv.draggingItemStack);
++									playerInv.draggingItemStack = slotStack;
++								}
++							} else {
++								if(mouseButton == 0) {
++				// LMB has the most complicated state machine in this class. Keep gesture detection above
++				// the vanilla-style pickup / place logic below, or clicks will fight drag / double-click behavior.
++									int amountToTake = playerInv.draggingItemStack.stackSize;
++									int spaceLeft = this.getMaxAcceptableStackSize(hoveredSlot, slotStack) - slotStack.stackSize;
++									if(amountToTake > spaceLeft) {
++										amountToTake = spaceLeft;
++									}
++
++									playerInv.draggingItemStack.splitStack(amountToTake);
++									if(playerInv.draggingItemStack.stackSize == 0) {
++										playerInv.draggingItemStack = null;
++									}
++
++									slotStack.stackSize += amountToTake;
++								} else if(mouseButton == 1) {
++									int amountToTake = 1;
++									int spaceLeft = this.getMaxAcceptableStackSize(hoveredSlot, slotStack) - slotStack.stackSize;
++									if(amountToTake > spaceLeft) {
++										amountToTake = spaceLeft;
++									}
++
++									playerInv.draggingItemStack.splitStack(amountToTake);
++									if(playerInv.draggingItemStack.stackSize == 0) {
++										playerInv.draggingItemStack = null;
++									}
++
++									slotStack.stackSize += amountToTake;
++								}
++							}
++						} else if(this.areItemStacksCompatible(slotStack, playerInv.draggingItemStack) && playerInv.draggingItemStack.getMaxStackSize() > 1) {
++							int amountToTake = slotStack.stackSize;
++							if(amountToTake > 0 && amountToTake + playerInv.draggingItemStack.stackSize <= playerInv.draggingItemStack.getMaxStackSize()) {
++								playerInv.draggingItemStack.stackSize += amountToTake;
++								slotStack.splitStack(amountToTake);
++								if(slotStack.stackSize == 0) {
++									hoveredSlot.putStack((ItemStack)null);
++								}
++
++								hoveredSlot.onPickupFromSlot();
++							}
++						}
++					}
++				}
++
++				hoveredSlot.onSlotChanged();
++			} else if(playerInv.draggingItemStack != null) {
++				int guiLeft = (this.width - this.xSize) / 2;
++				int guiTop = (this.height - this.ySize) / 2;
++				if(mouseX < guiLeft || mouseY < guiTop || mouseX >= guiLeft + this.xSize || mouseY >= guiTop + this.ySize) {
++					EntityPlayerSP player = this.mc.thePlayer;
++					if(mouseButton == 0) {
++				// LMB has the most complicated state machine in this class. Keep gesture detection above
++				// the vanilla-style pickup / place logic below, or clicks will fight drag / double-click behavior.
++						player.dropPlayerItem(playerInv.draggingItemStack);
++						playerInv.draggingItemStack = null;
++					}
++
++					if(mouseButton == 1) {
++						player.dropPlayerItem(playerInv.draggingItemStack.splitStack(1));
++						if(playerInv.draggingItemStack.stackSize == 0) {
++							playerInv.draggingItemStack = null;
++						}
++					}
++				}
++			}
++		}
++	}
++
++	/**
++	 * Mouse release handler.
++	 *
++	 * Left-drag distribution must commit here rather than in the per-frame drag updater. If the
++	 * state is cleared too early, distribution previews vanish and nothing is applied on release.
++	 */
++	protected void mouseMovedOrUp(int mouseX, int mouseY, int mouseButton) {
++		if(mouseButton == 0) {
++			if(this.isLeftDragDistributing) {
++				this.applyLeftDragDistribution(this.mc.thePlayer.inventory);
++				this.isLeftDragDistributing = false;
++				this.leftDragDistributionSlots.clear();
++				this.isLeftClickDragging = false;
++				this.leftDragStartedWithHeldItem = false;
++				this.lastShiftClickedSlot = null;
++				this.leftClickDraggedSlots.clear();
++				return;
++			}
++
++			this.isLeftClickDragging = false;
++			this.leftDragStartedWithHeldItem = false;
++			this.lastShiftClickedSlot = null;
++			this.leftClickDraggedSlots.clear();
++		} else if(mouseButton == 1) {
++			this.finishRightClickDrag();
++			this.ignoreMouseClicksUntilRightRelease = false;
++		}
++	}
++
++	protected void keyTyped(char typedChar, int keyCode) {
++		if(keyCode == 1 || keyCode == this.mc.gameSettings.keyBindInventory.keyCode) {
+ 			this.mc.displayGuiScreen((GuiScreen)null);
+ 		}
+-
+ 	}
+ 
+ 	public void onGuiClosed() {
+ 		if(this.mc.thePlayer != null) {
+-			InventoryPlayer var1 = this.mc.thePlayer.inventory;
+-			if(var1.draggingItemStack != null) {
+-				this.mc.thePlayer.dropPlayerItem(var1.draggingItemStack);
+-				var1.draggingItemStack = null;
++			InventoryPlayer playerInv = this.mc.thePlayer.inventory;
++			if(playerInv.draggingItemStack != null) {
++				this.mc.thePlayer.dropPlayerItem(playerInv.draggingItemStack);
++				playerInv.draggingItemStack = null;
+ 			}
+-
+ 		}
+ 	}
+ 
+ 	public boolean doesGuiPauseGame() {
+ 		return false;
++	}
++
++	/**
++	 * Shift-click / quick-move implementation.
++	 *
++	 * Routing rules:
++	 * - from player inventory -> prefer external container targets first, then swap between
++	 *   main inventory and hotbar
++	 * - from external container -> prefer player hotbar first, then main inventory
++	 * - never treat craft result slots or the player's 2x2 craft matrix as generic targets
++	 */
++	private boolean shiftClickMove(Slot clickedSlot) {
++		ItemStack clickedStack = clickedSlot.getStack();
++		if(clickedStack == null) {
++			return false;
++		} else {
++			boolean clickedInPlayerInv = clickedSlot.inventory == this.mc.thePlayer.inventory;
++			boolean movedAny = false;
++			List externalSlots = new ArrayList();
++			List hotbarSlots = new ArrayList();
++			List mainInvSlots = new ArrayList();
++
++			for(int i = 0; i < this.inventorySlots.size(); ++i) {
++				SlotInventory s = (SlotInventory)this.inventorySlots.get(i);
++				if(s != clickedSlot) {
++					if(this.isNormalPlayerInventorySlot(s)) {
++						if(s.slotIndex >= 0 && s.slotIndex < 9) {
++							hotbarSlots.add(s);
++						} else {
++							mainInvSlots.add(s);
++						}
++					} else if(this.isGenericExternalTarget(s, clickedStack)) {
++						externalSlots.add(s);
++					}
++				}
++			}
++
++			List targetList = new ArrayList();
++			if(clickedInPlayerInv) {
++				targetList.addAll(externalSlots);
++				if(clickedSlot.slotIndex >= 0 && clickedSlot.slotIndex < 9) {
++					targetList.addAll(mainInvSlots);
++				} else {
++					targetList.addAll(hotbarSlots);
++				}
++			} else {
++				targetList.addAll(hotbarSlots);
++				targetList.addAll(mainInvSlots);
++			}
++
++			for(int i = 0; i < targetList.size(); ++i) {
++				SlotInventory targetSlot = (SlotInventory)targetList.get(i);
++				ItemStack targetStack = targetSlot.getStack();
++				if(targetStack != null && targetSlot.isItemValid(clickedStack) && this.areItemStacksCompatible(targetStack, clickedStack)) {
++					int spaceLeft = this.getMaxAcceptableStackSize(targetSlot, targetStack) - targetStack.stackSize;
++					if(spaceLeft > 0) {
++						int amountToMove = spaceLeft;
++						if(clickedStack.stackSize < amountToMove) {
++							amountToMove = clickedStack.stackSize;
++						}
++
++						targetStack.stackSize += amountToMove;
++						clickedStack.stackSize -= amountToMove;
++						targetSlot.onSlotChanged();
++						clickedSlot.onSlotChanged();
++						movedAny = true;
++						if(clickedStack.stackSize <= 0) {
++							clickedSlot.putStack((ItemStack)null);
++							clickedSlot.onPickupFromSlot();
++							return true;
++						}
++					}
++				}
++			}
++
++			if(clickedStack.stackSize > 0) {
++				for(int i = 0; i < targetList.size(); ++i) {
++					SlotInventory targetSlot = (SlotInventory)targetList.get(i);
++					if(targetSlot.getStack() == null && targetSlot.isItemValid(clickedStack)) {
++						int amountToMove = clickedStack.stackSize;
++						int slotLimit = this.getMaxAcceptableStackSize(targetSlot, clickedStack);
++						if(amountToMove > slotLimit) {
++							amountToMove = slotLimit;
++						}
++
++						if(amountToMove > 0) {
++							if(amountToMove == clickedStack.stackSize) {
++								targetSlot.putStack(clickedStack);
++								clickedSlot.putStack((ItemStack)null);
++								clickedSlot.onPickupFromSlot();
++							} else {
++								targetSlot.putStack(clickedStack.splitStack(amountToMove));
++								clickedSlot.onSlotChanged();
++							}
++
++							targetSlot.onSlotChanged();
++							return true;
++						}
++					}
++				}
++			}
++
++			return movedAny;
++		}
++	}
++
++	// Only the main player inventory + hotbar are generic insertion targets. Armor and craft-grid
++	// storage live in InventoryPlayer too, but are intentionally excluded from generic routing.
++	private boolean isNormalPlayerInventorySlot(Slot slot) {
++		return slot.inventory == this.mc.thePlayer.inventory && slot.slotIndex >= 0 && slot.slotIndex < 36;
++	}
++
++	// Generic external targets are anything outside the player's normal inventory that explicitly
++	// accepts the item via inventory slot rules. This is what keeps furnaces, chests, etc. smart.
++	private boolean isGenericExternalTarget(Slot slot, ItemStack stack) {
++		if(slot instanceof SlotCrafting) {
++			return false;
++		} else if(this.isPlayerCraftMatrixSlot(slot)) {
++			return false;
++		} else {
++			return slot.inventory != this.mc.thePlayer.inventory && slot.inventory.isItemValidForSlot(slot.slotIndex, stack);
++		}
++	}
++
++	// The personal 2x2 craft matrix must not be treated as a generic shift-click / wheel target.
++	// Otherwise inventory items route into it, which is one of the original bugs this patch fixed.
++	private boolean isPlayerCraftMatrixSlot(Slot slot) {
++		return this instanceof GuiInventory && slot.inventory instanceof InventoryCrafting && slot.inventory.getSizeInventory() == 4;
++	}
++
++	private int getMaxAcceptableStackSize(Slot slot, ItemStack stack) {
++		int maxStack = stack.getMaxStackSize();
++		if(slot.getSlotStackLimit() < maxStack) {
++			maxStack = slot.getSlotStackLimit();
++		}
++
++		return maxStack;
++	}
++
++	private boolean areItemStacksCompatible(ItemStack stackA, ItemStack stackB) {
++		return stackA != null && stackB != null && stackA.itemID == stackB.itemID && stackA.itemDamage == stackB.itemDamage;
++	}
++
++	private void pickupMatchingSlotToCursor(Slot slot, ItemStack cursorStack) {
++		if(slot != null && cursorStack != null) {
++			ItemStack slotStack = slot.getStack();
++			if(this.areItemStacksCompatible(slotStack, cursorStack)) {
++				int maxStack = cursorStack.getMaxStackSize();
++				if(cursorStack.stackSize < maxStack) {
++					int needed = maxStack - cursorStack.stackSize;
++					int toTake = needed;
++					if(slotStack.stackSize < needed) {
++						toTake = slotStack.stackSize;
++					}
++
++					cursorStack.stackSize += toTake;
++					slotStack.stackSize -= toTake;
++					if(slotStack.stackSize <= 0) {
++						slot.putStack((ItemStack)null);
++					}
++
++					slot.onPickupFromSlot();
++					slot.onSlotChanged();
++				}
++			}
++		}
++	}
++
++	/**
++	 * Mouse-wheel transfer tweak.
++	 *
++	 * Scroll down pushes one item out of the hovered stack into the opposite inventory.
++	 * Scroll up pulls one compatible item into the hovered stack from the opposite inventory.
++	 */
++	private void handleMouseWheel(int mouseX, int mouseY, int wheelDelta) {
++		if(this.mc == null || this.mc.thePlayer == null) {
++			return;
++		}
++
++		InventoryPlayer playerInv = this.mc.thePlayer.inventory;
++		if(playerInv == null || playerInv.draggingItemStack != null || this.isLeftClickDragging || this.isRightClickDragging) {
++			return;
++		}
++
++		Slot hoveredSlot = this.getSlotAtPosition(mouseX, mouseY);
++		if(!this.canUseWheelTweakOnSlot(hoveredSlot)) {
++			return;
++		}
++
++		int steps = wheelDelta / 120;
++		if(steps == 0) {
++			steps = wheelDelta > 0 ? 1 : -1;
++		}
++
++		if(steps < 0) {
++			for(int i = 0; i < -steps; ++i) {
++				if(!this.scrollMoveOneOutOfSlot(hoveredSlot)) {
++					break;
++				}
++			}
++		} else {
++			for(int i = 0; i < steps; ++i) {
++				if(!this.scrollMoveOneIntoSlot(hoveredSlot)) {
++					break;
++				}
++			}
++		}
++	}
++
++	private boolean canUseWheelTweakOnSlot(Slot slot) {
++		return slot != null && !(slot instanceof SlotCrafting) && !this.isPlayerCraftMatrixSlot(slot);
++	}
++
++	// Returns the other side of the currently open GUI for wheel transfers:
++	// player inventory <-> external container inventory.
++	private List getOppositeInventorySlotsForWheel(Slot hoveredSlot) {
++		ArrayList result = new ArrayList();
++		boolean hoveredInPlayerInv = this.isNormalPlayerInventorySlot(hoveredSlot);
++
++		for(int i = 0; i < this.inventorySlots.size(); ++i) {
++			SlotInventory slot = (SlotInventory)this.inventorySlots.get(i);
++			if(slot != hoveredSlot) {
++				if(hoveredInPlayerInv) {
++					if(slot.inventory != this.mc.thePlayer.inventory && !this.isPlayerCraftMatrixSlot(slot) && !(slot instanceof SlotCrafting)) {
++						result.add(slot);
++					}
++				} else if(this.isNormalPlayerInventorySlot(slot)) {
++					result.add(slot);
++				}
++			}
++		}
++
++		return result;
++	}
++
++	private boolean scrollMoveOneOutOfSlot(Slot sourceSlot) {
++		ItemStack sourceStack = sourceSlot.getStack();
++		if(sourceStack == null || sourceStack.stackSize <= 0) {
++			return false;
++		}
++
++		List targets = this.getOppositeInventorySlotsForWheel(sourceSlot);
++		if(targets.size() == 0) {
++			return false;
++		}
++
++		Slot targetSlot = this.findSingleItemScrollTarget(targets, sourceStack);
++		if(targetSlot == null) {
++			return false;
++		}
++
++		if(sourceSlot instanceof SlotCrafting) {
++			return false;
++		}
++
++		ItemStack movedStack = sourceSlot.inventory.decrStackSize(sourceSlot.slotIndex, 1);
++		if(movedStack == null) {
++			return false;
++		}
++
++		if(movedStack.stackSize > 1) {
++			movedStack.stackSize = 1;
++		}
++
++		this.placeSingleItemIntoSlot(targetSlot, movedStack);
++		if(sourceSlot.getStack() == null || sourceSlot.getStack().stackSize <= 0) {
++			sourceSlot.putStack((ItemStack)null);
++		}
++		sourceSlot.onPickupFromSlot();
++		sourceSlot.onSlotChanged();
++		targetSlot.onSlotChanged();
++		return true;
++	}
++
++	private boolean scrollMoveOneIntoSlot(Slot targetSlot) {
++		List sourceSlots = this.getOppositeInventorySlotsForWheel(targetSlot);
++		if(sourceSlots.size() == 0) {
++			return false;
++		}
++
++		ItemStack targetStack = targetSlot.getStack();
++		if(targetStack == null) {
++			return false;
++		}
++
++		if(targetStack.stackSize >= this.getMaxAcceptableStackSize(targetSlot, targetStack)) {
++			return false;
++		}
++
++		for(int i = 0; i < sourceSlots.size(); ++i) {
++			Slot sourceSlot = (Slot)sourceSlots.get(i);
++			ItemStack sourceStack = sourceSlot.getStack();
++			if(sourceStack != null && this.areItemStacksCompatible(sourceStack, targetStack) && targetSlot.isItemValid(sourceStack)) {
++				ItemStack movedStack = sourceSlot.inventory.decrStackSize(sourceSlot.slotIndex, 1);
++				if(movedStack != null) {
++					if(sourceSlot.getStack() == null || sourceSlot.getStack().stackSize <= 0) {
++						sourceSlot.putStack((ItemStack)null);
++					}
++					targetStack.stackSize += 1;
++					sourceSlot.onPickupFromSlot();
++					sourceSlot.onSlotChanged();
++					targetSlot.onSlotChanged();
++					return true;
++				}
++			}
++		}
++
++		return false;
++	}
++
++	// Wheel transfers prefer stacking into existing compatible stacks before filling empty slots.
++	private Slot findSingleItemScrollTarget(List targets, ItemStack sourceStack) {
++		for(int i = 0; i < targets.size(); ++i) {
++			Slot targetSlot = (Slot)targets.get(i);
++			ItemStack targetStack = targetSlot.getStack();
++			if(targetStack != null && targetSlot.isItemValid(sourceStack) && this.areItemStacksCompatible(targetStack, sourceStack) && targetStack.stackSize < this.getMaxAcceptableStackSize(targetSlot, targetStack)) {
++				return targetSlot;
++			}
++		}
++
++		for(int i = 0; i < targets.size(); ++i) {
++			Slot targetSlot = (Slot)targets.get(i);
++			if(targetSlot.getStack() == null && targetSlot.isItemValid(sourceStack) && this.getMaxAcceptableStackSize(targetSlot, sourceStack) > 0) {
++				return targetSlot;
++			}
++		}
++
++		return null;
++	}
++
++	private void placeSingleItemIntoSlot(Slot targetSlot, ItemStack singleItemStack) {
++		ItemStack targetStack = targetSlot.getStack();
++		if(targetStack == null) {
++			targetSlot.putStack(singleItemStack);
++		} else {
++			targetStack.stackSize += singleItemStack.stackSize;
++		}
+ 	}
+ }
+--- net/minecraft/src/InventoryPlayer.java
++++ net/minecraft/src/InventoryPlayer.java
+@@ -1,6 +1,16 @@
+ package net.minecraft.src;
+ 
++/**
++ * Player inventory implementation.
++ *
++ * For this patch, the important distinction is that only mainInventory is treated
++ * as a generic insertion target. Armor and personal crafting slots still exist in
++ * this class, but they are intentionally excluded from broad container routing so
++ * shift-click and other helpers do not send items into them by accident.
++ */
+ public class InventoryPlayer implements IInventory {
++	// Main inventory plus hotbar. Generic transfer helpers are only allowed to target
++	// this array; armor/crafting are handled by their own slot types and rules.
+ 	public ItemStack[] mainInventory = new ItemStack[37];
+ 	public ItemStack[] armorInventory = new ItemStack[4];
+ 	public ItemStack[] craftingInventory = new ItemStack[4];
+@@ -399,5 +409,14 @@
+ 		}
+ 
+ 		return var1;
++	}
++
++
++	@Override
++	public boolean isItemValidForSlot(int var1, ItemStack var2) {
++		// Only normal player inventory slots are generic insertion targets.
++		// Armor slots and the personal 2x2 crafting grid must be routed explicitly by
++		// their slot classes or screen-specific logic, not by broad inventory helpers.
++		return var1 >= 0 && var1 < this.mainInventory.length;
+ 	}
+ }
+--- net/minecraft/src/InventoryCrafting.java
++++ net/minecraft/src/InventoryCrafting.java
+@@ -1,5 +1,11 @@
+ package net.minecraft.src;
+ 
++/**
++ * Backing inventory for a crafting grid.
++ *
++ * Unlike InventoryCraftResult, crafting matrix slots are normal input slots, so
++ * generic container helpers are allowed to insert items into them.
++ */
+ public class InventoryCrafting implements IInventory {
+ 	private ItemStack[] stackList;
+ 	private int nbrSlots;
+@@ -61,5 +67,12 @@
+ 	}
+ 
+ 	public void onInventoryChanged() {
++	}
++
++	@Override
++	public boolean isItemValidForSlot(int var1, ItemStack var2) {
++		// Crafting matrix slots are ordinary inputs. Special handling belongs to the
++		// result slot, not to the grid itself.
++		return true;
+ 	}
+ }
+--- net/minecraft/src/IInventory.java
++++ net/minecraft/src/IInventory.java
+@@ -1,5 +1,12 @@
+ package net.minecraft.src;
+ 
++/**
++ * Common inventory contract used by containers, tile entities, and inventory-backed entities.
++ *
++ * The added isItemValidForSlot(...) hook is the key extension used by this patch set:
++ * GuiContainer asks each inventory which slots may accept a given stack when routing
++ * shift-clicks, wheel transfers, and drag placement.
++ */
+ public interface IInventory {
+ 	int getSizeInventory();
+ 
+@@ -14,4 +21,14 @@
+ 	int getInventoryStackLimit();
+ 
+ 	void onInventoryChanged();
++
++	/**
++	 * Returns true if the given stack may be inserted into the specified slot.
++	 *
++	 * This is intentionally queried by container-side QoL logic before performing
++	 * generic transfers. Output-only slots should return false here so features such
++	 * as shift-click routing, wheel movement, and drag placement do not treat them as
++	 * valid destinations.
++	 */
++	boolean isItemValidForSlot(int var1, ItemStack var2);
+ }
+--- net/minecraft/src/SlotArmor.java
++++ net/minecraft/src/SlotArmor.java
+@@ -1,5 +1,12 @@
+ package net.minecraft.src;
+ 
++/**
++ * Specialized slot for armor equipment in the player inventory screen.
++ *
++ * Armor slots intentionally override generic inventory acceptance rules because
++ * they only accept one item and only for the matching armor type (or a pumpkin
++ * in the helmet slot).
++ */
+ class SlotArmor extends SlotInventory {
+ 	final int field_1124_c;
+ 	final GuiInventory field_1123_d;
+@@ -15,10 +22,13 @@
+ 	}
+ 
+ 	public boolean isItemValid(ItemStack var1) {
+-		if(var1.getItem() instanceof ItemArmor) {
++		// Armor validation lives here rather than InventoryPlayer.isItemValidForSlot(...)
++		// so generic player-inventory transfers do not treat armor slots as normal targets.
++		if(var1 == null) {
++			return false;
++		} else if(var1.getItem() instanceof ItemArmor) {
+ 			return ((ItemArmor)var1.getItem()).armorType == this.field_1124_c;
+ 		} else {
+-			System.out.println(var1.getItem().shiftedIndex + ", " + this.field_1124_c);
+ 			return var1.getItem().shiftedIndex == Block.pumpkin.blockID ? this.field_1124_c == 0 : false;
+ 		}
+ 	}
+--- net/minecraft/src/InventoryLargeChest.java
++++ net/minecraft/src/InventoryLargeChest.java
+@@ -1,5 +1,12 @@
+ package net.minecraft.src;
+ 
++/**
++ * Logical view of a double chest.
++ *
++ * This class does not own storage; it simply maps a contiguous slot range across
++ * two underlying chest inventories. Slot validation stays permissive because each
++ * half of a chest accepts all items.
++ */
+ public class InventoryLargeChest implements IInventory {
+ 	private String name;
+ 	private IInventory upperChest;
+@@ -20,6 +27,7 @@
+ 	}
+ 
+ 	public ItemStack getStackInSlot(int var1) {
++		// Slots [0, upperSize) address the first chest; the remainder address the second.
+ 		return var1 >= this.upperChest.getSizeInventory() ? this.lowerChest.getStackInSlot(var1 - this.upperChest.getSizeInventory()) : this.upperChest.getStackInSlot(var1);
+ 	}
+ 
+@@ -43,5 +51,11 @@
+ 	public void onInventoryChanged() {
+ 		this.upperChest.onInventoryChanged();
+ 		this.lowerChest.onInventoryChanged();
++	}
++	
++	@Override
++	public boolean isItemValidForSlot(int var1, ItemStack var2) {
++		// Double chests do not impose per-slot restrictions beyond normal stack limits.
++		return true;
+ 	}
+ }
+--- net/minecraft/src/InventoryCraftResult.java
++++ net/minecraft/src/InventoryCraftResult.java
+@@ -1,5 +1,11 @@
+ package net.minecraft.src;
+ 
++/**
++ * Single-slot inventory that backs the crafting output.
++ *
++ * This inventory exists only to expose the crafted result; items should never be
++ * inserted into it by generic container helpers.
++ */
+ public class InventoryCraftResult implements IInventory {
+ 	private ItemStack[] stackResult = new ItemStack[1];
+ 
+@@ -34,5 +40,11 @@
+ 	}
+ 
+ 	public void onInventoryChanged() {
++	}
++
++	@Override
++	public boolean isItemValidForSlot(int var1, ItemStack var2) {
++		// Output-only by design: routing and drag helpers must never treat the craft result as an insertion target.
++		return false;
+ 	}
+ }
+--- net/minecraft/src/TileEntityChest.java
++++ net/minecraft/src/TileEntityChest.java
+@@ -1,5 +1,11 @@
+ package net.minecraft.src;
+ 
++/**
++ * Standard chest tile entity.
++ *
++ * The only patch-specific behavior here is the explicit slot-validity method so
++ * generic container routing can treat chests as unrestricted storage targets.
++ */
+ public class TileEntityChest extends TileEntity implements IInventory {
+ 	private ItemStack[] field_827_a = new ItemStack[36];
+ 
+@@ -58,7 +64,6 @@
+ 				this.field_827_a[var5] = new ItemStack(var4);
+ 			}
+ 		}
+-
+ 	}
+ 
+ 	public void writeToNBT(NBTTagCompound var1) {
+@@ -79,5 +84,11 @@
+ 
+ 	public int getInventoryStackLimit() {
+ 		return 64;
++	}
++
++	@Override
++	public boolean isItemValidForSlot(int var1, ItemStack var2) {
++		// Chest slots are unrestricted storage slots.
++		return true;
+ 	}
+ }
+--- net/minecraft/src/Slot.java
++++ net/minecraft/src/Slot.java
+@@ -1,5 +1,12 @@
+ package net.minecraft.src;
+ 
++/**
++ * Minimal slot wrapper around an IInventory index.
++ *
++ * The important patch behavior here is that slot validity now delegates to the
++ * backing inventory instead of always returning true. That keeps container-side
++ * transfer helpers generic while allowing special inventories to reject inserts.
++ */
+ public class Slot {
+ 	public final int slotIndex;
+ 	public final IInventory inventory;
+@@ -14,7 +21,10 @@
+ 	}
+ 
+ 	public boolean isItemValid(ItemStack var1) {
+-		return true;
++		// Null is always invalid here. Non-null stacks defer to the owning inventory
++		// so result slots, furnace outputs, armor slots, etc. can participate in the
++		// same generic transfer code.
++		return var1 != null && this.inventory.isItemValidForSlot(this.slotIndex, var1);
+ 	}
+ 
+ 	public ItemStack getStack() {
+--- net/minecraft/src/EntityMinecart.java
++++ net/minecraft/src/EntityMinecart.java
+@@ -2,6 +2,13 @@
+ 
+ import java.util.List;
+ 
++/**
++ * Minecart entity with optional inventory-backed variants.
++ *
++ * The patch-specific addition here is simple: storage minecarts participate in the
++ * same slot-validity contract as other inventories, and they remain unrestricted
++ * insertion targets like chests.
++ */
+ public class EntityMinecart extends Entity implements IInventory {
+ 	private ItemStack[] cargoItems;
+ 	public int a;
+@@ -657,6 +664,12 @@
+ 	}
+ 
+ 	public void onInventoryChanged() {
++	}
++
++	@Override
++	public boolean isItemValidForSlot(int var1, ItemStack var2) {
++		// Storage minecart slots behave like chest slots: any item may be inserted.
++		return true;
+ 	}
+ 
+ 	public boolean interact(EntityPlayer var1) {
