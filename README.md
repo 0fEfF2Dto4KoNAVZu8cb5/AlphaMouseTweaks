@@ -31,6 +31,7 @@ Check the repository for the `.patch` file to apply these edits to your own Retr
 
 This mod was developed using [RetroMCP-Java](https://github.com/MCPHackers/RetroMCP-Java), and almost entirely "vibe-coded" using AI.
 I am NOT a programmer—I'm just a player who loves old-school Minecraft and wanted a better way to play the game. I am almost certain that this code is sloppy, messy, and highly inefficient... but it works!
+
 If you are a Java developer and would like to clean this up, fix bugs, or add features, please contribute! Pull requests and code reviews are incredibly welcome.
 
 ## Credits
