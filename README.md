@@ -24,6 +24,16 @@ Older versions of Minecraft have very basic and sometimes frustrating inventory 
 3. Delete the `META-INF` folder.
 4. Drag and drop all of the files **inside of the zip** into the jar, overwriting the original.
 
+### Special Note for Linux Users
+
+Due to an old bug in Alpha's LWJGL engine, the Shift key is often not detected properly on Linux. This mod includes a custom workaround using JNA (Java Native Access) to fix this!
+
+If you run into issues with the Shift-Click feature on Linux, add `jna.jar` to your game:
+1. Download the latest `jna.jar` from the [Maven Repository](https://repo1.maven.org/maven2/net/java/dev/jna/jna/).
+2. Open your `minecraft.jar` and the 'jna.jar' using an archiver like 7-Zip or WinRAR.
+3. Drag and drop all of the files inside of `jna.jar` into `minecraft.jar`, overwriting the original.
+4. Delete the `META-INF` folder.
+
 *For developers:*
 Check the repository for the `.patch` file to apply these edits to your own RetroMCP-Java workspace!
 
